@@ -1,5 +1,6 @@
 # %%writefile /content/drive/MyDrive/shopwise-recommendation-system/dashboard/app.py
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -46,6 +47,14 @@ def load_parquet(path: Path) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
+def simulated_item_price(item_id: int) -> int:
+    return 25_000 + (int(item_id) * 7_919 % 175_000)
+
+
+def format_rupiah(amount: int) -> str:
+    return f"Rp{amount:,}".replace(",", ".")
+
+
 # Muat seluruh artefak eksperimen
 try:
     profiling = load_json(RESULTS_DIR / "01_profiling_summary.json")
@@ -77,6 +86,7 @@ page = st.sidebar.radio(
         "4. Model Comparison",
         "5. Evaluation",
         "6. Benchmark (Pandas vs PySpark)",
+        "7. Simulasi E-commerce",
     ],
 )
 st.sidebar.markdown("---")
@@ -413,3 +423,206 @@ elif page == "6. Benchmark (Pandas vs PySpark)":
         "Hasil ini mencerminkan overhead eksekusi Spark di satu mesin dan efisiensi amortisasi overhead saat skala data naik "
         "(throughput Spark naik +48% dari 25% ke 100%), bukan pembuktian skalabilitas cluster multi-node."
     )
+
+# ==============================================================================
+# HALAMAN 7: SIMULASI E-COMMERCE
+# ==============================================================================
+elif page == "7. Simulasi E-commerce":
+    st.title("Simulasi Toko ShopWise")
+    st.caption(
+        "Jelajahi katalog demo, tambahkan produk ke keranjang, dan buat pesanan simulasi. "
+        "Harga dibuat untuk demo; tidak ada pembayaran atau transaksi nyata."
+    )
+
+    if "shop_cart" not in st.session_state:
+        st.session_state["shop_cart"] = {}
+    if "shop_orders" not in st.session_state:
+        st.session_state["shop_orders"] = []
+
+    catalog = demo_meta.loc[pd.to_numeric(demo_meta["available"], errors="coerce").eq(1)].copy()
+    catalog["itemid"] = catalog["itemid"].astype(int)
+    catalog["price"] = catalog["itemid"].map(simulated_item_price)
+    catalog["product_name"] = catalog["itemid"].map(lambda item_id: f"Produk Demo #{item_id}")
+    catalog["category_label"] = catalog["root_categoryid"].map(
+        lambda value: f"Kategori {int(value)}" if pd.notna(value) else "Kategori tidak diketahui"
+    )
+    catalog = catalog.sort_values("itemid").reset_index(drop=True)
+    catalog_by_id = catalog.set_index("itemid")
+
+    visitors = sorted(int(visitor_id) for visitor_id in demo_recs["visitorid"].unique())
+    selected_visitor = st.selectbox(
+        "Simulasi sebagai visitor",
+        visitors,
+        key="shop_visitor_id",
+        help="Visitor dipakai untuk menampilkan rekomendasi Hybrid demo yang sudah tersedia.",
+    )
+
+    summary_cols = st.columns(3)
+    summary_cols[0].metric("Produk tersedia", f"{len(catalog):,}")
+    summary_cols[1].metric("Item di keranjang", sum(st.session_state["shop_cart"].values()))
+    summary_cols[2].metric("Pesanan simulasi", len(st.session_state["shop_orders"]))
+
+    st.subheader("Rekomendasi untuk Anda")
+    recommended = (
+        demo_recs.loc[
+            (demo_recs["visitorid"] == selected_visitor)
+            & (demo_recs["model"] == "Hybrid (alpha=0.3)")
+        ]
+        .sort_values("rank")
+        .merge(
+            catalog[["itemid", "category_label", "price"]],
+            on="itemid",
+            how="inner",
+        )
+        .head(6)
+    )
+
+    if recommended.empty:
+        st.info("Tidak ada rekomendasi tersedia untuk visitor ini.")
+    else:
+        recommendation_cols = st.columns(3)
+        for index, product in enumerate(recommended.itertuples(index=False)):
+            with recommendation_cols[index % 3]:
+                st.markdown(f"**Produk Demo #{product.itemid}**")
+                st.caption(f"{product.category_label} · {format_rupiah(int(product.price))}")
+                if st.button(
+                    "Tambah ke keranjang",
+                    key=f"shop_recommend_{selected_visitor}_{product.itemid}",
+                ):
+                    cart = st.session_state["shop_cart"]
+                    cart[int(product.itemid)] = cart.get(int(product.itemid), 0) + 1
+
+    st.subheader("Katalog")
+    filter_cols = st.columns([1, 2])
+    root_categories = sorted(
+        int(category_id)
+        for category_id in catalog["root_categoryid"].dropna().unique()
+    )
+    selected_category = filter_cols[0].selectbox(
+        "Kategori",
+        ["Semua"] + root_categories,
+        key="shop_category",
+    )
+    item_search = filter_cols[1].text_input(
+        "Cari berdasarkan ID item",
+        key="shop_item_search",
+        placeholder="Contoh: 5411",
+    ).strip()
+
+    filtered_catalog = catalog
+    if selected_category != "Semua":
+        filtered_catalog = filtered_catalog.loc[
+            filtered_catalog["root_categoryid"].eq(selected_category)
+        ]
+    if item_search:
+        filtered_catalog = filtered_catalog.loc[
+            filtered_catalog["itemid"].astype(str).str.contains(item_search, regex=False)
+        ]
+
+    st.caption(
+        f"{len(filtered_catalog):,} produk cocok. Pilihan dropdown dibatasi ke 100 hasil pertama; "
+        "gunakan pencarian ID untuk menemukan item tertentu."
+    )
+    st.dataframe(
+        filtered_catalog[["itemid", "product_name", "category_label", "price"]]
+        .head(12)
+        .assign(Harga=lambda frame: frame["price"].map(format_rupiah))
+        .drop(columns="price"),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    product_options = filtered_catalog["itemid"].head(100).astype(int).tolist()
+    if product_options:
+        selected_item = st.selectbox(
+            "Pilih produk",
+            product_options,
+            format_func=lambda item_id: (
+                f"Produk Demo #{item_id} · "
+                f"{catalog_by_id.at[item_id, 'category_label']} · "
+                f"{format_rupiah(int(catalog_by_id.at[item_id, 'price']))}"
+            ),
+            key="shop_selected_item",
+        )
+        if st.button("Tambah produk pilihan", key="shop_add_selected"):
+            cart = st.session_state["shop_cart"]
+            selected_item = int(selected_item)
+            cart[selected_item] = cart.get(selected_item, 0) + 1
+    else:
+        st.info("Tidak ada produk yang cocok dengan filter.")
+
+    st.subheader("Keranjang")
+    cart = st.session_state["shop_cart"]
+    if not cart:
+        st.info("Keranjang masih kosong. Tambahkan produk dari rekomendasi atau katalog.")
+    else:
+        subtotal = 0
+        for item_id, quantity in list(cart.items()):
+            product = catalog_by_id.loc[int(item_id)]
+            line_total = int(product["price"]) * quantity
+            subtotal += line_total
+            item_cols = st.columns([4, 2, 1, 1, 1, 1])
+            item_cols[0].write(f"**{product['product_name']}** · {product['category_label']}")
+            item_cols[1].write(format_rupiah(int(product["price"])))
+            if item_cols[2].button(
+                "−",
+                key=f"shop_decrease_{item_id}",
+                disabled=quantity <= 1,
+            ):
+                cart[int(item_id)] = quantity - 1
+            item_cols[3].write(f"{quantity}x")
+            if item_cols[4].button("+", key=f"shop_increase_{item_id}"):
+                cart[int(item_id)] = quantity + 1
+            if item_cols[5].button("Hapus", key=f"shop_remove_{item_id}"):
+                cart.pop(int(item_id))
+
+        st.metric("Subtotal", format_rupiah(subtotal))
+        payment_method = st.selectbox(
+            "Metode pembayaran (simulasi)",
+            ["Transfer bank demo", "E-wallet demo", "Bayar di tempat demo"],
+            key="shop_payment_method",
+        )
+        if st.button("Buat pesanan simulasi", type="primary"):
+            order_items = [
+                {
+                    "itemid": int(item_id),
+                    "product_name": str(catalog_by_id.at[int(item_id), "product_name"]),
+                    "quantity": int(quantity),
+                    "unit_price": int(catalog_by_id.at[int(item_id), "price"]),
+                }
+                for item_id, quantity in cart.items()
+            ]
+            order = {
+                "order_id": f"SIM-{len(st.session_state['shop_orders']) + 1:04d}",
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "visitorid": int(selected_visitor),
+                "payment_method": payment_method,
+                "items": order_items,
+                "total": subtotal,
+            }
+            st.session_state["shop_orders"].insert(0, order)
+            cart.clear()
+            st.success(
+                f"Pesanan {order['order_id']} berhasil dibuat sebagai simulasi. "
+                "Tidak ada pembayaran nyata."
+            )
+
+    st.subheader("Riwayat pesanan pada sesi ini")
+    orders = st.session_state["shop_orders"]
+    if orders:
+        orders_table = pd.DataFrame(
+            [
+                {
+                    "ID Pesanan": order["order_id"],
+                    "Waktu": order["created_at"],
+                    "Visitor": order["visitorid"],
+                    "Jumlah Item": sum(item["quantity"] for item in order["items"]),
+                    "Metode": order["payment_method"],
+                    "Total": format_rupiah(order["total"]),
+                }
+                for order in orders
+            ]
+        )
+        st.dataframe(orders_table, use_container_width=True, hide_index=True)
+    else:
+        st.caption("Pesanan yang dibuat akan tampil di sini selama sesi browser ini aktif.")
